@@ -2,7 +2,7 @@ from fastapi import FastAPI, File, UploadFile, HTTPException, Request, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, HTMLResponse
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any , Union
 import os
 import uuid
 import aiohttp
@@ -11,9 +11,12 @@ from datetime import datetime
 import shutil
 from pathlib import Path
 
+from agent import Retriever, Summarizer, Explainer, Comparer, OutlineGenerator
+
 # 数据模型定义
 from pydantic import BaseModel
 from typing import List, Optional
+from utils.file_parser import extract_text
 
 
 class ChatResponse(BaseModel):
@@ -26,6 +29,7 @@ class FileInfo(BaseModel):
     filename: str
     path: str
     upload_time: datetime
+    content: str = ""
 
 
 app = FastAPI(title="智能科研助手API", version="1.0.0")
@@ -42,41 +46,6 @@ app.add_middleware(
 # 配置静态文件服务
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
-# 阿里云百炼配置
-ALIYUN_BAILIAN_CONFIG = {
-    "api_base": "https://dashscope.aliyuncs.com/api/v1",
-    "api_key": os.getenv("DASHSCOPE_API_KEY"),
-    "model": "qwen-plus",
-    "enable_search": True
-}
-
-# 检查API密钥
-if not ALIYUN_BAILIAN_CONFIG["api_key"]:
-    raise ValueError("DASHSCOPE_API_KEY环境变量未设置")
-
-# 研究任务配置
-RESEARCH_TASKS = {
-    "information_retrieval": {
-        "name": "信息检索",
-        "system_prompt": "你是一个专业的研究助手。请根据用户的研究主题，提供全面、准确的信息检索结果。包括关键概念、最新发展、相关理论和应用领域。使用Markdown格式组织内容，包括标题、列表、代码块等。确保信息结构清晰，分点说明。"
-    },
-    "literature_summary": {
-        "name": "文献摘要",
-        "system_prompt": "你是一个专业的学术研究助手。请对用户提供的文献内容进行摘要和分析，提炼关键观点、研究方法和结论。使用Markdown格式组织内容，包括标题、列表、代码块等。确保信息结构清晰，分点说明。"
-    },
-    "concept_explanation": {
-        "name": "概念解释",
-        "system_prompt": "你是一个专业知识解释助手。请清晰、全面地解释用户询问的专业概念，包括定义、背景、相关理论、应用场景和实际例子。使用易于理解的语言。使用Markdown格式组织内容，包括标题、列表、代码块等。确保信息结构清晰，分点说明。"
-    },
-    "viewpoint_comparison": {
-        "name": "观点对比",
-        "system_prompt": "你是一个专业的分析助手。请对用户提供的不同观点或理论进行全面的对比分析，包括各自的优点、缺点、适用场景和学术支持。提供平衡、客观的分析。使用Markdown格式组织内容，包括标题、列表、代码块等。确保信息结构清晰，分点说明。"
-    },
-    "outline_generation": {
-        "name": "大纲生成",
-        "system_prompt": "你是一个专业的学术写作助手。请根据用户的研究主题，生成一个结构合理、内容全面的论文或报告大纲。包括引言、文献综述、方法论、结果分析、结论等部分。使用Markdown格式组织内容，包括标题、列表、代码块等。确保信息结构清晰，分点说明。"
-    }
-}
 
 # 存储对话历史和文件
 conversation_histories = {}
@@ -88,70 +57,43 @@ async def init_bailian_session():
     return aiohttp.ClientSession()
 
 
-# 调用阿里云百炼API
-async def call_bailian_api(session: aiohttp.ClientSession, messages: List[Dict[str, str]],
-                           temperature: float = 0.8, max_tokens: int = 2000) -> Dict[str, Any]:
-    """调用阿里云百炼的qwen-plus模型API"""
-    url = f"{ALIYUN_BAILIAN_CONFIG['api_base']}/services/aigc/text-generation/generation"
-    headers = {
-        "Authorization": f"Bearer {ALIYUN_BAILIAN_CONFIG['api_key']}",
-        "Content-Type": "application/json"
-    }
-
-    payload = {
-        "model": ALIYUN_BAILIAN_CONFIG["model"],
-        "input": {
-            "messages": messages
-        },
-        "parameters": {
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-            "result_format": "message"
-        }
-    }
-
-    if ALIYUN_BAILIAN_CONFIG["enable_search"]:
-        payload["parameters"]["enable_search"] = True
-
-    try:
-        async with session.post(url, headers=headers, json=payload) as response:
-            if response.status == 200:
-                return await response.json()
-            else:
-                error_text = await response.text()
-                raise HTTPException(status_code=response.status, detail=f"API调用失败: {error_text}")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"调用阿里云API时发生错误: {str(e)}")
-
-
 # 处理研究任务
+retriever, summarizer, explainer, comparer, outlineGenerator = Retriever(), Summarizer(), Explainer(), Comparer(), OutlineGenerator()
 async def handle_research_task(session: aiohttp.ClientSession, task_type: str, user_query: str,
                                context: List[Dict[str, str]] = None, files: List[FileInfo] = None) -> str:
     """处理不同类型的研究任务"""
-    task_config = RESEARCH_TASKS.get(task_type, RESEARCH_TASKS["information_retrieval"])
+    if task_type == "concept_explanation":
+        agent = explainer
+    elif task_type == "viewpoint_comparison":
+        agent = comparer
+    elif task_type == "outline_generation":
+        agent = outlineGenerator
+    elif task_type == "literature_summary":
+        agent = summarizer
+    else: # 默认为信息检索
+        agent = retriever
 
+    # 历史消息
     messages = []
-    messages.append({"role": "system", "content": task_config["system_prompt"]})
-
     if context:
         messages.extend(context)
-
+    # 处理上传的文件内容
     file_content = ""
     if files:
-        file_content = "\n".join([f"文件 '{f.filename}' 的内容已上传，可供参考。" for f in files])
+        # 将所有文件内容合并
+        file_contents = []
+        for f in files:
+            if hasattr(f, 'content'):
+                file_contents.append(f"文件 '{f.filename}' 的内容:\n{f.content}")
+            else:
+                file_contents.append(f"文件 '{f.filename}' 的内容无法读取")
+        file_content = "\n\n".join(file_contents)
 
     user_message = user_query
     if file_content:
         user_message = f"{user_query}\n\n相关文件信息:\n{file_content}"
 
-    messages.append({"role": "user", "content": user_message})
-
-    response = await call_bailian_api(session, messages)
-
-    if "output" in response and "choices" in response["output"] and len(response["output"]["choices"]) > 0:
-        return response["output"]["choices"][0]["message"]["content"]
-    else:
-        return "抱歉，我没有得到有效的响应。请稍后再试。"
+    return agent.reply(user_message, messages=messages)
 
 
 # 分析查询意图
@@ -170,7 +112,7 @@ def analyze_query_intent(query: str) -> str:
         return "information_retrieval"
 
 
-# 保存上传的文件
+# 修改save_uploaded_file函数，使其能够读取文件内容
 async def save_uploaded_file(file: UploadFile) -> FileInfo:
     file_id = str(uuid.uuid4())
     file_extension = os.path.splitext(file.filename)[1]
@@ -178,14 +120,19 @@ async def save_uploaded_file(file: UploadFile) -> FileInfo:
 
     os.makedirs("uploads", exist_ok=True)
 
+    # 保存文件
     with open(file_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
+
+    content = extract_text(file_path)
+
 
     return FileInfo(
         id=file_id,
         filename=file.filename,
         path=file_path,
-        upload_time=datetime.now()
+        upload_time=datetime.now(),
+        content=content  # 添加内容字段
     )
 
 
@@ -214,7 +161,7 @@ async def serve_frontend():
 async def chat_endpoint(
         message: str = Form(...),
         session_id: str = Form(...),
-        files: Optional[List[UploadFile]] = File(None)
+        files: Union[UploadFile, List[UploadFile], None] = File(default=None)
 ):
     """处理聊天请求"""
     try:
@@ -224,8 +171,18 @@ async def chat_endpoint(
         conversation_history = conversation_histories[session_id]
 
         file_infos = []
+
+        file_list: List[UploadFile] = []
         if files:
-            for file in files:
+            if isinstance(files, list):
+                file_list = files
+            else:
+                file_list = [files]
+
+        if file_list:
+            print(f"收到 {len(file_list)} 个文件")
+            for file in file_list:
+                print(f"文件名: {file.filename}, 类型: {type(file)}")
                 file_info = await save_uploaded_file(file)
                 file_infos.append(file_info)
                 if session_id not in uploaded_files:
